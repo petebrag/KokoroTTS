@@ -164,6 +164,70 @@ final class KokoroTTSModel: ObservableObject {
 
     // Set up media key controls (play/pause on keyboard)
     setupRemoteCommandCenter()
+
+    // Keep speech on the Mac's output device, whatever the input device is
+    installOutputPin()
+  }
+
+  // MARK: - Output device pin
+
+  /// On macOS, AVAudioEngine re-selects its output device when the default *input*
+  /// device changes. With an aggregate input that contains BlackHole, it starts
+  /// playing into BlackHole, which is silent. So the engine's output is pinned to
+  /// the system default output device, and pinned again whenever the default input
+  /// or output changes or the engine reconfigures (Pete, 2026-11-30).
+  private static func defaultOutputDeviceID() -> AudioDeviceID? {
+    var deviceID = AudioDeviceID(0)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    var address = AudioObjectPropertyAddress(
+      mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: kAudioObjectPropertyElementMain)
+    let status = AudioObjectGetPropertyData(
+      AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID)
+    return status == noErr && deviceID != 0 ? deviceID : nil
+  }
+
+  private func engineOutputDeviceID() -> AudioDeviceID? {
+    guard let unit = audioEngine.outputNode.audioUnit else { return nil }
+    var deviceID = AudioDeviceID(0)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    let status = AudioUnitGetProperty(
+      unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &deviceID, &size)
+    return status == noErr ? deviceID : nil
+  }
+
+  /// Points the engine's output at the system default output device, if it is not there already.
+  func pinOutputToDefaultDevice() {
+    guard let unit = audioEngine.outputNode.audioUnit,
+          let target = Self.defaultOutputDeviceID(),
+          engineOutputDeviceID() != target else { return }
+    var deviceID = target
+    let status = AudioUnitSetProperty(
+      unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+      &deviceID, UInt32(MemoryLayout<AudioDeviceID>.size))
+    print("Pinned audio output to device \(target), status \(status)")
+  }
+
+  private func installOutputPin() {
+    pinOutputToDefaultDevice()
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    for selector in [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDefaultInputDevice] {
+      var address = AudioObjectPropertyAddress(
+        mSelector: selector,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain)
+      AudioObjectAddPropertyListenerBlock(system, &address, DispatchQueue.main) { [weak self] _, _ in
+        self?.pinOutputToDefaultDevice()
+        // The engine moves its own output a moment after an input change; pin again after it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.pinOutputToDefaultDevice() }
+      }
+    }
+    NotificationCenter.default.addObserver(
+      forName: .AVAudioEngineConfigurationChange, object: audioEngine, queue: .main
+    ) { [weak self] _ in
+      self?.pinOutputToDefaultDevice()
+    }
   }
 
   /// Warms up the TTS model by running a short inference.
@@ -241,7 +305,8 @@ final class KokoroTTSModel: ObservableObject {
       UInt32(MemoryLayout<UInt32>.size)
     )
 
-    // Start the audio engine
+    // Make sure speech goes to the Mac's output device, then start the audio engine
+    pinOutputToDefaultDevice()
     do {
       try audioEngine.start()
     } catch {
